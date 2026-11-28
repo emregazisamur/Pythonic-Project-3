@@ -3,15 +3,18 @@
 # Covered PDF Topics: Week 9 - Psycopg (%s), transactions, JOIN, AVG, ON CONFLICT DO NOTHING RETURNING, pg_dump
 #                     Week 10 - Repository pattern (InMemoryRepository vs PostgresRepository)
 
+import copy
+import itertools
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime
+from dataclasses import replace
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 import psycopg
 from models import Alert, FxRate, Game, PriceSnapshot, SaleEvent, Store, User, WishlistItem
-import os
 
 
 def get_database_url(env_var: str = "DATABASE_URL") -> str:
@@ -362,4 +365,154 @@ class InMemoryRepository(GameTrackerRepository):
         ...
 
     # Implement all abstract methods from GameTrackerRepository using in-memory structures.
-    ...
+        self._users: dict[int, User] = {}
+        self._stores: dict[int, Store] = {}
+        self._games: dict[int, Game] = {}
+        self._wishlist: dict[tuple[int, int], WishlistItem] = {}
+        self._snapshots: list[PriceSnapshot] = []
+        self._fx_rates: list[FxRate] = []
+        self._sale_events: dict[tuple[str, date], SaleEvent] = {}
+        self._alerts: dict[tuple[int, str, int], Alert] = {}
+        self._ids = {
+            name: itertools.count(1)
+            for name in ("user", "game", "snapshot", "fx_rate", "sale_event", "alert")
+        }
+
+    # Implements all abstract methods from GameTrackerRepository using in-memory structures.
+    # Behaviour mirrors schema.sql (UNIQUE keys, foreign keys) so rule tests match PostgreSQL.
+
+    def upsert_user(self, user: User) -> User:
+        for other in self._users.values():
+            if other.name == user.name and other.telegram_chat_id != user.telegram_chat_id:
+                raise ValueError(f"user name already taken: {user.name!r}")
+        existing = next(
+            (u for u in self._users.values() if u.telegram_chat_id == user.telegram_chat_id),
+            None,
+        )
+        saved = copy.copy(user)  # copies, so later changes on the caller's object do not leak in
+        saved.id = existing.id if existing is not None else next(self._ids["user"])
+        self._users[saved.id] = saved
+        return copy.copy(saved)
+
+    def get_user_by_name(self, name: str) -> User | None:
+        for user in self._users.values():
+            if user.name == name:
+                return copy.copy(user)
+        return None
+
+    def upsert_stores(self, stores: list[Store]) -> int:
+        for store in stores:
+            self._stores[store.id] = store
+        return len(stores)
+
+    def upsert_game(self, game: Game) -> Game:
+        existing = next(
+            (g for g in self._games.values() if g.cheapshark_game_id == game.cheapshark_game_id),
+            None,
+        )
+        game_id = existing.id if existing is not None else next(self._ids["game"])
+        saved = replace(game, id=game_id)
+        self._games[game_id] = saved
+        return saved
+
+    def search_games_by_title(self, pattern: str, limit: int = 10) -> list[Game]:
+        needle = pattern.lower()
+        matches = [g for g in self._games.values() if needle in g.title.lower()]
+        return sorted(matches, key=lambda g: g.title.lower())[:limit]
+
+    def add_wishlist_item(self, item: WishlistItem) -> None:
+        if item.user_id not in self._users:
+            raise LookupError(f"unknown user_id: {item.user_id}")
+        if item.game_id not in self._games:
+            raise LookupError(f"unknown game_id: {item.game_id}")
+        key = (item.user_id, item.game_id)
+        existing = self._wishlist.get(key)
+        added_at = item.added_at or (
+            existing.added_at if existing is not None else datetime.now(timezone.utc)
+        )
+        self._wishlist[key] = replace(item, added_at=added_at)
+
+    def remove_wishlist_item(self, user_id: int, game_id: int) -> bool:
+        return self._wishlist.pop((user_id, game_id), None) is not None
+
+    def get_wishlist_for_user(self, user_id: int) -> list[tuple[Game, WishlistItem]]:
+        rows = [
+            (self._games[gid], item)
+            for (uid, gid), item in self._wishlist.items()
+            if uid == user_id
+        ]
+        return sorted(rows, key=lambda row: row[0].title.lower())
+
+    def get_users_wanting_game(self, game_id: int) -> list[tuple[User, WishlistItem]]:
+        rows = [
+            (copy.copy(self._users[uid]), item)
+            for (uid, gid), item in self._wishlist.items()
+            if gid == game_id
+        ]
+        return sorted(rows, key=lambda row: row[0].id)
+
+    def insert_price_snapshot(self, snapshot: PriceSnapshot) -> PriceSnapshot:
+        saved = replace(snapshot, id=next(self._ids["snapshot"]))
+        self._snapshots.append(saved)
+        return saved
+
+    def get_average_price_last_days(self, game_id: int, days: int = 30) -> Decimal | None:
+        recent = [
+            s
+            for s in self._snapshots
+            if s.game_id == game_id
+            # "now" uses the snapshot's own timezone style (naive or aware), like a DB clock
+            and s.fetched_at >= datetime.now(s.fetched_at.tzinfo) - timedelta(days=days)
+        ]
+        if not recent:
+            return None
+        return sum((s.sale_price for s in recent), Decimal("0")) / len(recent)
+
+    def get_latest_snapshots_by_store(self, game_id: int) -> list[tuple[Store, PriceSnapshot]]:
+        latest: dict[int, PriceSnapshot] = {}
+        for snap in self._snapshots:
+            if snap.game_id != game_id:
+                continue
+            current = latest.get(snap.store_id)
+            if current is None or (snap.fetched_at, snap.id) >= (current.fetched_at, current.id):
+                latest[snap.store_id] = snap
+        return [
+            (self._stores[store_id], snap)
+            for store_id, snap in sorted(latest.items())
+            if store_id in self._stores and self._stores[store_id].is_active
+        ]
+
+    def save_fx_rate(self, rate: FxRate) -> FxRate:
+        saved = replace(rate, id=next(self._ids["fx_rate"]))
+        self._fx_rates.append(saved)
+        return saved
+
+    def get_latest_fx_rate(self, currency_code: str = "USD") -> FxRate | None:
+        candidates = [r for r in self._fx_rates if r.currency_code == currency_code]
+        return max(candidates, key=lambda r: (r.fetched_at, r.id), default=None)
+
+    def upsert_sale_events(self, events: list[SaleEvent]) -> int:
+        for event in events:
+            key = (event.name, event.start_date)  # same uniqueness as schema.sql
+            existing = self._sale_events.get(key)
+            event_id = existing.id if existing is not None else next(self._ids["sale_event"])
+            self._sale_events[key] = replace(event, id=event_id)
+        return len(events)
+
+    def get_upcoming_sale_events(self, from_date: datetime, within_days: int = 10) -> list[SaleEvent]:
+        window_start = from_date.date()
+        window_end = window_start + timedelta(days=within_days)
+        rows = [
+            e
+            for e in self._sale_events.values()
+            if e.end_date >= window_start and e.start_date <= window_end
+        ]
+        return sorted(rows, key=lambda e: e.start_date)
+
+    def record_alert_if_new(self, alert: Alert) -> Alert | None:
+        key = (alert.user_id, alert.rule_type, alert.snapshot_id)
+        if key in self._alerts:
+            return None
+        saved = replace(alert, id=next(self._ids["alert"]))
+        self._alerts[key] = saved
+        return saved
