@@ -11,6 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 import psycopg
 from models import Alert, FxRate, Game, PriceSnapshot, SaleEvent, Store, User, WishlistItem
+import os
 
 
 def get_database_url(env_var: str = "DATABASE_URL") -> str:
@@ -26,6 +27,12 @@ def get_database_url(env_var: str = "DATABASE_URL") -> str:
     PDF Topic: Week 9 Slide 36 (Environment-based DATABASE_URL configuration).
     """
     ...
+    url = os.environ.get(env_var, "").strip()
+    if not url:
+        raise EnvironmentError(f"Environment variable {env_var} is missing or empty")
+    if not url.startswith(("postgres://", "postgresql://")):
+        raise ValueError(f"{env_var} must start with 'postgres://' or 'postgresql://'")
+    return url
 
 
 @contextmanager
@@ -41,6 +48,10 @@ def get_db_connection(dsn: str | None = None) -> Iterator[psycopg.Connection]:
     PDF Topic: Week 9 Slides 16-17 & 36 (Context manager transaction safety).
     """
     ...
+    url = dsn if dsn is not None else get_database_url()
+    # Psycopg 3: leaving the "with" block commits, an exception rolls back, and the connection is closed.
+    with psycopg.connect(url) as conn:
+        yield conn
 
 
 def apply_schema_file(conn: psycopg.Connection, schema_path: Path) -> None:
@@ -56,6 +67,13 @@ def apply_schema_file(conn: psycopg.Connection, schema_path: Path) -> None:
     PDF Topic: Week 9 Slides 5 & 23 (Explicit schema contract).
     """
     ...
+    if not schema_path.is_file():
+        raise FileNotFoundError(f"Schema file not found: {schema_path}")
+    sql = schema_path.read_text(encoding="utf-8")
+    # Without parameters, Psycopg 3 accepts multiple statements in one execute().
+    # transaction() rolls back everything and re-raises if any statement fails.
+    with conn.transaction():
+        conn.execute(sql)
 
 
 def export_sql_backup(dsn: str, output_path: Path) -> Path:

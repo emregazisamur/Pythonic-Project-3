@@ -8,6 +8,7 @@ from decimal import Decimal
 from typing import Any
 
 
+
 @dataclass(frozen=True)
 class Money:
     """
@@ -30,6 +31,10 @@ class Money:
         PDF Topic: Week 10 Slide 54 & 59 (validation on initialization).
         """
         ...
+        if self.amount < 0:
+            raise ValueError("amount must be non-negative")
+        if self.currency not in {"USD", "TRY"}:
+            raise ValueError(f"unsupported currency: {self.currency!r}")
 
     def __add__(self, other: object) -> "Money":
         """
@@ -43,6 +48,9 @@ class Money:
         PDF Topic: Week 10 Slide 70 (Operator overloading with __add__).
         """
         ...
+        if not isinstance(other, Money) or other.currency != self.currency:
+            return NotImplemented
+        return Money(self.amount + other.amount, self.currency)
 
 
 class User:
@@ -73,6 +81,15 @@ class User:
         PDF Topic: Week 10 Slides 54, 58, 59 (__init__ and encapsulation).
         """
         ...
+        if monthly_budget_try <= 0:
+            raise ValueError("monthly_budget_try must be greater than 0")
+        if spent_this_month_try < 0:
+            raise ValueError("spent_this_month_try must be non-negative")
+        self.id = id
+        self.name = name
+        self.telegram_chat_id = telegram_chat_id
+        self._monthly_budget_try = monthly_budget_try
+        self._spent_this_month_try = spent_this_month_try
 
     @property
     def monthly_budget_try(self) -> Decimal:
@@ -86,6 +103,7 @@ class User:
         PDF Topic: Week 10 Slide 60 (Read-only @property).
         """
         ...
+        return self._monthly_budget_try
 
     @property
     def remaining_budget_try(self) -> Decimal:
@@ -98,6 +116,8 @@ class User:
         PDF Topic: Week 10 Slide 60 (Computed @property).
         """
         ...
+        remaining = self._monthly_budget_try - self._spent_this_month_try
+        return max(remaining, Decimal("0.00"))
 
     def update_budget(self, new_budget_try: Decimal) -> None:
         """
@@ -110,6 +130,9 @@ class User:
         PDF Topic: Week 10 Slide 59 (Keeping state mutation rules inside one method).
         """
         ...
+        if new_budget_try <= 0:
+            raise ValueError("new_budget_try must be greater than 0")
+        self._monthly_budget_try = new_budget_try
 
 
 @dataclass(frozen=True)
@@ -176,6 +199,10 @@ class PriceSnapshot:
         PDF Topic: Week 10 Slide 60 (@property).
         """
         ...
+        if self.normal_price == 0:
+            return Decimal("0")
+        ratio = (self.normal_price - self.sale_price) / self.normal_price
+        return min(max(ratio, Decimal("0")), Decimal("1"))
 
 
 @dataclass(frozen=True)
@@ -203,6 +230,7 @@ class FxRate:
         PDF Topic: Week 9 Slides 41-42 (TTL invalidation).
         """
         ...
+        return (now - self.fetched_at).total_seconds() > ttl_seconds
 
 
 @dataclass(frozen=True)
