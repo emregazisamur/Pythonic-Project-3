@@ -36,7 +36,7 @@ def format_cell(value: object) -> str:
     Raises: None.
     PDF Topic: Week 10 Slides 69 & 72 (@singledispatch runtime dispatch).
     """
-    ...
+    return str(value)
 
 
 @format_cell.register(Money)
@@ -50,7 +50,9 @@ def _format_money_cell(value: Money) -> str:
     Raises: None.
     PDF Topic: Week 10 Slide 69 (@singledispatch registration).
     """
-    ...
+    symbols = {"USD": "$", "TRY": "₺"}
+    symbol = symbols.get(value.currency, f"{value.currency} ")
+    return f"{symbol}{value.amount:.2f}"
 
 
 @format_cell.register(datetime)
@@ -65,7 +67,7 @@ def _format_date_cell(value: date | datetime) -> str:
     Raises: None.
     PDF Topic: Week 10 Slide 69 (date_cell example).
     """
-    ...
+    return value.strftime("%d/%m/%Y")
 
 
 @overload
