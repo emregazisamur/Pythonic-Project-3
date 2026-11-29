@@ -1,216 +1,270 @@
 # Module: sources.py
-# Open task pool: Any team member can implement the API clients, fixture loader, or web scraper.
-# Covered PDF Topics: Week 10 - ABC & Polymorphism (PriceSource), API extraction, HTTP 429 retry, Web Scraping (BeautifulSoup)
-
+# Week 10: ABC, polymorphism, API extraction and web scraping.
+import json
+import re
+import time
+import xml.etree.ElementTree as ET
 from abc import ABC, abstractmethod
+from dataclasses import replace
+from datetime import date, datetime, timezone
+from decimal import Decimal
 from pathlib import Path
+
+import requests
+from bs4 import BeautifulSoup
 from models import FxRate, Game, PriceSnapshot, SaleEvent, Store
+
+CHEAPSHARK_URL = 'https://www.cheapshark.com/api/1.0'
+
+
+def _utc_now():
+    return datetime.now(timezone.utc)
+
+
+def _get(url, timeout, params=None, headers=None, retries=0):
+    for attempt in range(retries + 1):
+        try:
+            response = requests.get(url, timeout=timeout, params=params, headers=headers)
+            if response.status_code == 429 or response.status_code >= 500:
+                if attempt < retries:
+                    delay = response.headers.get('Retry-After', 2 ** attempt)
+                    delay = int(delay) if str(delay).isdigit() else 2 ** attempt
+                    time.sleep(min(delay, 60))
+                    continue
+            response.raise_for_status()
+            return response
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            if attempt < retries:
+                time.sleep(2 ** attempt)
+                continue
+            raise ConnectionError(f'Request failed: {url}') from exc
+        except requests.RequestException as exc:
+            raise ConnectionError(f'Request failed: {url}') from exc
+
+
+def _snapshot(game, store_id, sale, normal, source, raw, stamp):
+    if any(not p.is_finite() or p < 0 for p in (sale, normal)):
+        raise ValueError('Invalid price')
+    if game.id is None:
+        raise ValueError('Save the game before fetching prices')
+    savings = max(Decimal(0), (normal - sale) / normal * 100) if normal else Decimal(0)
+    return PriceSnapshot(None, game.id, store_id, sale, normal,
+                         savings.quantize(Decimal('0.01')), source, stamp, raw)
+
+
+def _parse_prices(game, data, source, stamp):
+    info = data['info']
+    lowest = data.get('cheapestPriceEver') or {}
+    game = replace(game, title=info.get('title') or game.title,
+                   steam_app_id=int(info.get('steamAppID') or 0) or game.steam_app_id)
+    if lowest.get('price') is not None:
+        game = replace(game, cheapest_price_ever=Decimal(str(lowest['price'])),
+                       cheapest_ever_date=datetime.fromtimestamp(int(lowest['date']), timezone.utc)
+                       if lowest.get('date') else None)
+    snapshots = [_snapshot(game, int(d['storeID']), Decimal(str(d['price'])),
+                           Decimal(str(d['retailPrice'])), source, d, stamp) for d in data['deals']]
+    return game, snapshots
 
 
 class PriceSource(ABC):
-    """
-    Purpose: Abstract base class unifying live APIs and offline JSON fixtures under one interface.
-    PDF Topic: Week 10 Slides 61-63 (ABC, Polymorphism, Liskov Substitution Principle).
-    """
-
     @property
     @abstractmethod
     def source_name(self) -> str:
-        """
-        Purpose: Returns the identifier of the data source ('cheapshark', 'steam', or 'fixture').
-        Args: None.
-        Returns:
-            str: Source identifier string.
-        Raises: None.
-        PDF Topic: Week 10 Slides 60-61.
-        """
         ...
 
     @abstractmethod
     def fetch_game_prices(self, game: Game) -> tuple[Game, list[PriceSnapshot]]:
-        """
-        Purpose: Fetches current store prices and historical lowest price metadata for a game.
-        Args:
-            game (Game): Target game entity.
-        Returns:
-            tuple[Game, list[PriceSnapshot]]: Updated Game metadata and extracted PriceSnapshots.
-        Raises:
-            ConnectionError: If network request fails or rate-limit retries are exhausted.
-            ValueError: If response payload cannot be parsed.
-        PDF Topic: Week 10 Slides 62-63 (Polymorphic contract).
-        """
         ...
 
 
 class CheapSharkSource(PriceSource):
-    """
-    Purpose: Fetches storefront lists, game search results, and multi-store prices from CheapShark REST API.
-    PDF Topic: Week 10 Slide 63 & Robustness (custom User-Agent, HTTP 429 Retry-After backoff).
-    """
+    def __init__(self, user_agent: str, timeout_sec: float = 10.0, max_retries: int = 3):
+        if not user_agent.strip() or user_agent.lower().startswith(('python-requests', 'curl', 'mozilla', 'wget')):
+            raise ValueError('Use a descriptive User-Agent')
+        if timeout_sec <= 0 or max_retries < 0:
+            raise ValueError('Invalid timeout or retries')
+        self.user_agent, self.timeout_sec, self.max_retries = user_agent.strip(), timeout_sec, max_retries
 
-    def __init__(self, user_agent: str, timeout_sec: float = 10.0, max_retries: int = 3) -> None:
-        """
-        Purpose: Configures CheapShark client with a mandatory descriptive User-Agent header.
-        Args:
-            user_agent (str): Descriptive identifier, e.g., 'OyunIndirimAvcisi/1.0 (team@uni.edu.tr)'.
-            timeout_sec (float): HTTP request timeout in seconds.
-            max_retries (int): Maximum retry attempts on HTTP 429 / 5xx responses.
-        Returns: None.
-        Raises:
-            ValueError: If user_agent is empty or generic.
-        PDF Topic: Week 10 Slide 54 & API Robustness.
-        """
-        ...
+    @property
+    def source_name(self) -> str:
+        return 'cheapshark'
+
+    def _json(self, endpoint, params=None):
+        return _get(f'{CHEAPSHARK_URL}/{endpoint}', self.timeout_sec, params,
+                    {'User-Agent': self.user_agent}, self.max_retries).json()
 
     def fetch_stores(self) -> list[Store]:
-        """
-        Purpose: Retrieves all 35 digital stores from GET /api/1.0/stores.
-        Args: None.
-        Returns:
-            list[Store]: List of Store objects with active status.
-        Raises:
-            ConnectionError: On HTTP error or timeout.
-        PDF Topic: REST API JSON extraction.
-        """
-        ...
+        return [Store(int(s['storeID']), s['storeName'], int(s['isActive']) == 1)
+                for s in self._json('stores')]
 
     def search_game(self, title: str) -> list[Game]:
-        """
-        Purpose: Searches games by title via GET /api/1.0/games?title=...
-        Args:
-            title (str): Game title query.
-        Returns:
-            list[Game]: Candidate Game objects.
-        Raises:
-            ValueError: If title is blank.
-            ConnectionError: On HTTP failure.
-        PDF Topic: REST API JSON extraction.
-        """
-        ...
+        if not title.strip():
+            raise ValueError('Game title cannot be empty')
+        return [Game(None, str(g['gameID']), g['external'], int(g.get('steamAppID') or 0) or None)
+                for g in self._json('games', {'title': title.strip()})]
 
     def fetch_game_prices(self, game: Game) -> tuple[Game, list[PriceSnapshot]]:
-        """
-        Purpose: Fetches store deals and cheapestPriceEver from GET /api/1.0/games?id=<gameID>.
-        Args:
-            game (Game): Game containing cheapshark_game_id.
-        Returns:
-            tuple[Game, list[PriceSnapshot]]: Updated Game and per-store PriceSnapshots.
-        Raises:
-            ConnectionError: If HTTP 429 Retry-After backoff exceeds max_retries.
-        PDF Topic: Week 10 Slide 63 (Polymorphic override).
-        """
-        ...
+        try:
+            return _parse_prices(game, self._json('games', {'id': game.cheapshark_game_id}),
+                                 self.source_name, _utc_now())
+        except (KeyError, TypeError, ArithmeticError) as exc:
+            raise ValueError('Invalid CheapShark response') from exc
 
 
 class SteamStoreSource(PriceSource):
-    """
-    Purpose: Fetches official Steam store pricing (cc=tr) as a secondary verification source.
-    PDF Topic: Week 10 Slide 63 (Second concrete PriceSource implementation).
-    """
+    def __init__(self, country_code: str = 'tr', timeout_sec: float = 10.0):
+        self.country_code, self.timeout_sec = country_code, timeout_sec
 
-    def __init__(self, country_code: str = "tr", timeout_sec: float = 10.0) -> None:
-        """
-        Purpose: Initializes Steam Store API client with region code and timeout.
-        Args:
-            country_code (str): Steam region code (default 'tr').
-            timeout_sec (float): Request timeout in seconds.
-        Returns: None.
-        Raises: None.
-        PDF Topic: Week 10 Slide 54.
-        """
-        ...
+    @property
+    def source_name(self) -> str:
+        return 'steam'
 
     def fetch_game_prices(self, game: Game) -> tuple[Game, list[PriceSnapshot]]:
-        """
-        Purpose: Queries Steam appdetails API if game.steam_app_id is set and converts cents to Decimal.
-        Args:
-            game (Game): Game entity with optional steam_app_id.
-        Returns:
-            tuple[Game, list[PriceSnapshot]]: Game and single-item Steam snapshot list (empty if no steam_app_id).
-        Raises:
-            ConnectionError: If Steam Store API fails.
-        PDF Topic: Week 10 Slide 63 (Polymorphism).
-        """
-        ...
+        if not game.steam_app_id:
+            return game, []
+        app_id = str(game.steam_app_id)
+        response = _get('https://store.steampowered.com/api/appdetails', self.timeout_sec,
+                        {'appids': app_id, 'cc': self.country_code})
+        try:
+            entry = response.json()[app_id]
+            if entry['success'] is False:
+                return game, []
+            if entry['success'] is not True:
+                raise ValueError('Invalid Steam success flag')
+            data = entry['data']
+            price = data.get('price_overview')
+            if price is None:
+                if not data.get('is_free'):
+                    return game, []
+                price = {'currency': 'USD', 'initial': 0, 'final': 0, 'is_free': True}
+            # The database and business rules expect USD prices.
+            if price['currency'] != 'USD':
+                raise ValueError('Steam price is not in USD')
+            snap = _snapshot(game, 1, Decimal(str(price['final'])) / 100,
+                             Decimal(str(price['initial'])) / 100,
+                             self.source_name, price, _utc_now())
+            return game, [snap]
+        except (KeyError, TypeError, AttributeError, ArithmeticError) as exc:
+            raise ValueError('Invalid Steam response') from exc
 
 
 class FixturePriceSource(PriceSource):
-    """
-    Purpose: Loads recorded JSON responses from disk for deterministic offline demos and testing.
-    PDF Topic: Week 10 Slide 76 (Offline deterministic execution).
-    """
+    def __init__(self, fixtures_dir: Path):
+        self.fixtures_dir = Path(fixtures_dir)
+        if not self.fixtures_dir.is_dir():
+            raise FileNotFoundError(fixtures_dir)
 
-    def __init__(self, fixtures_dir: Path) -> None:
-        """
-        Purpose: Sets the directory path containing offline JSON fixture files.
-        Args:
-            fixtures_dir (Path): Directory with sample API JSON files.
-        Returns: None.
-        Raises:
-            FileNotFoundError: If fixtures_dir does not exist.
-        PDF Topic: Robustness & offline testing.
-        """
-        ...
+    @property
+    def source_name(self) -> str:
+        return 'fixture'
 
     def fetch_game_prices(self, game: Game) -> tuple[Game, list[PriceSnapshot]]:
-        """
-        Purpose: Parses local fixture JSON for the given game into PriceSnapshot objects.
-        Args:
-            game (Game): Target game.
-        Returns:
-            tuple[Game, list[PriceSnapshot]]: Game and fixture snapshots.
-        Raises:
-            FileNotFoundError: If no fixture file matches the game ID.
-        PDF Topic: Week 10 Slide 63 (LSP-compliant offline substitute).
-        """
-        ...
+        if not re.fullmatch(r'[A-Za-z0-9_-]+', game.cheapshark_game_id):
+            raise ValueError('Invalid game ID')
+        data = json.loads((self.fixtures_dir / f'{game.cheapshark_game_id}.json').read_text(encoding='utf-8'))
+        stamp = datetime.fromisoformat(data.get('fetched_at', '2000-01-01T00:00:00+00:00'))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return _parse_prices(game, data, self.source_name, stamp)
 
 
-def fetch_usd_try_rate(
-    timeout_sec: float = 8.0,
-    fallback_xml_url: str = "https://www.tcmb.gov.tr/kurlar/today.xml",
-) -> FxRate:
-    """
-    Purpose: Fetches USD/TRY rate from Truncgil JSON API, falling back to TCMB XML feed on failure.
-    Args:
-        timeout_sec (float): HTTP timeout in seconds.
-        fallback_xml_url (str): Backup TCMB XML endpoint URL.
-    Returns:
-        FxRate: Latest USD/TRY buying and selling rates.
-    Raises:
-        ConnectionError: If both primary JSON and backup XML sources fail.
-    PDF Topic: JSON & XML Data Extraction + multi-source fallback robustness.
-    """
-    ...
+def fetch_usd_try_rate(timeout_sec: float = 8.0,
+                       fallback_xml_url: str = 'https://www.tcmb.gov.tr/kurlar/today.xml') -> FxRate:
+    def rate(value):
+        text = str(value)
+        return Decimal(text.replace('.', '').replace(',', '.') if ',' in text else text)
+
+    try:
+        usd = _get('https://finans.truncgil.com/today.json', timeout_sec).json()['USD']
+        buying = rate(usd.get('Alış', usd.get('Buying')))
+        selling = rate(usd.get('Satış', usd.get('Selling')))
+        if any(not v.is_finite() or v <= 0 for v in (buying, selling)):
+            raise ValueError('Invalid exchange rate')
+        return FxRate(None, 'USD', buying, selling, 'truncgil', _utc_now())
+    except (ConnectionError, ValueError, KeyError, TypeError, ArithmeticError):
+        try:
+            usd = ET.fromstring(_get(fallback_xml_url, timeout_sec).content).find(".//Currency[@CurrencyCode='USD']")
+            unit = rate(usd.findtext('Unit', '1'))
+            buying, selling = rate(usd.findtext('ForexBuying')) / unit, rate(usd.findtext('ForexSelling')) / unit
+            if any(not v.is_finite() or v <= 0 for v in (buying, selling)):
+                raise ValueError('Invalid exchange rate')
+            return FxRate(None, 'USD', buying, selling, 'tcmb', _utc_now())
+        except (ConnectionError, ValueError, ET.ParseError, AttributeError, ArithmeticError) as exc:
+            raise ConnectionError('Both exchange-rate sources failed') from exc
 
 
 class SteamSaleScraper:
-    """
-    Purpose: Scrapes upcoming major Steam seasonal sale dates using BeautifulSoup with local HTML fallback.
-    PDF Topic: Mandatory course topic - Web Scraping & HTML Data Extraction.
-    """
-
-    def __init__(self, target_url: str, fallback_html_path: Path | None = None) -> None:
-        """
-        Purpose: Configures target sale-calendar URL and optional offline HTML backup file.
-        Args:
-            target_url (str): Web page URL listing Steam sale dates.
-            fallback_html_path (Path | None): Local HTML file used if network access is blocked.
-        Returns: None.
-        Raises: None.
-        PDF Topic: Web Scraping setup.
-        """
-        ...
+    def __init__(self, target_url: str, fallback_html_path: Path | None = None):
+        self.target_url = target_url
+        self.fallback_html_path = Path(fallback_html_path) if fallback_html_path else None
 
     def scrape_events(self) -> list[SaleEvent]:
-        """
-        Purpose: Downloads HTML (or reads fallback file) and extracts SaleEvent date ranges via BeautifulSoup.
-        Args: None.
-        Returns:
-            list[SaleEvent]: Parsed Steam seasonal sale windows.
-        Raises:
-            RuntimeError: If neither live URL nor fallback HTML can be read.
-            ValueError: If expected date entries cannot be parsed from HTML.
-        PDF Topic: Web Scraping & Data Extraction.
-        """
-        ...
+        try:
+            return self._parse(_get(self.target_url, 10).text)
+        except (ConnectionError, ValueError) as exc:
+            if not self.fallback_html_path:
+                if isinstance(exc, ConnectionError):
+                    raise RuntimeError('Could not download sale calendar') from exc
+                raise
+            try:
+                return self._parse(self.fallback_html_path.read_text(encoding='utf-8'))
+            except OSError as error:
+                raise RuntimeError('Could not read fallback HTML') from error
+
+    def _parse(self, html):
+        soup = BeautifulSoup(html, 'html.parser')
+        months = 'January February March April May June July August September October November December'.split()
+        month = {key.lower(): i for i, name in enumerate(months, 1) for key in (name, name[:3])}
+        pattern = '|'.join(sorted(month, key=len, reverse=True))
+        # Support both 17 December and December 17, including abbreviated months.
+        endpoint = rf'(?:(?:{pattern})\.?\s+\d{{1,2}}|\d{{1,2}}(?:\s+(?:{pattern})\.?)?)(?:,?\s+20\d{{2}})?'
+        date_range = re.compile(rf'(?<!\w)({endpoint})\s*(?:[-–—]|\bto\b)\s*({endpoint})(?!\w)', re.I)
+        sale_name = re.compile(r'\b(?:Steam\s+)?(?:Spring|Summer|Autumn|Fall|Winter)\s+Sale(?:\s+20\d{2})?\b', re.I)
+        today = _utc_now().date()
+        events = {}
+
+        def parts(value):
+            words = re.findall(r'[A-Za-z]+|\d+', value)
+            day = next(int(w) for w in words if w.isdigit() and len(w) <= 2)
+            mon = next((month[w.lower()] for w in words if w.lower() in month), None)
+            year = next((int(w) for w in words if w.isdigit() and len(w) == 4), None)
+            return day, mon, year
+
+        headings = ('h2', 'h3', 'h4', 'h5')
+        for tag in soup.select('h2, h3, h4, h5, tr'):
+            name = sale_name.search(tag.get_text(' ', strip=True))
+            if not name:
+                continue
+            match = date_range.search(tag.get_text(' ', strip=True))
+            # Only look at nearby content before the next sale heading.
+            if not match and tag.name in headings:
+                for sibling in tag.next_siblings:
+                    if getattr(sibling, 'name', None) in headings:
+                        break
+                    if getattr(sibling, 'name', None):
+                        if sibling.find(headings) or sale_name.search(sibling.get_text(' ', strip=True)):
+                            break
+                        match = date_range.search(sibling.get_text(' ', strip=True))
+                        if match:
+                            break
+            if not match:
+                continue
+            d1, m1, y1 = parts(match[1])
+            d2, m2, y2 = parts(match[2])
+            m1, m2 = m1 or m2, m2 or m1
+            if not m1:
+                continue
+            year = re.search(r'20\d{2}', name.group())
+            y1 = y1 or (y2 - (m1 > m2) if y2 else int(year.group()) if year else today.year)
+            y2 = y2 or y1 + (m1 > m2)
+            try:
+                start, end = date(y1, m1, d1), date(y2, m2, d2)
+            except ValueError:
+                continue
+            if end < start or start < today:
+                continue
+            label = name.group()
+            events[label.lower(), start] = SaleEvent(None, label, start, end, self.target_url)
+        if not events:
+            raise ValueError('No upcoming sale dates found')
+        return sorted(events.values(), key=lambda event: event.start_date)
