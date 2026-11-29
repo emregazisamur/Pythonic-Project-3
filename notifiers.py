@@ -4,6 +4,9 @@
 
 from abc import ABC, abstractmethod
 from models import Alert, User
+import logging
+import requests
+logger = logging.getLogger(__name__)
 
 
 class Notifier(ABC):
@@ -24,6 +27,10 @@ class Notifier(ABC):
         PDF Topic: Week 10 Slides 61 & 64 (Inherited concrete helper invoked via super()).
         """
         ...
+        text = text.strip()
+        if len(text) <= max_length:
+            return text
+        return text[: max_length - 1].rstrip() + "…"  # the ellipsis counts towards max_length
 
     @abstractmethod
     def send(self, user: User, alert: Alert) -> str:
@@ -59,6 +66,10 @@ class TelegramNotifier(Notifier):
         PDF Topic: Week 10 Slide 54 & secret management.
         """
         ...
+        if not bot_token or not bot_token.strip():
+            raise ValueError("bot_token must not be empty")
+        self._bot_token = bot_token.strip()
+        self._timeout_sec = timeout_sec
 
     def send(self, user: User, alert: Alert) -> str:
         """
@@ -73,6 +84,33 @@ class TelegramNotifier(Notifier):
         PDF Topic: Week 10 Slides 63-64 (Polymorphism and super()).
         """
         ...
+        text = super().clean_message(alert.message)
+        # The bot token is part of this URL, so it must never end up in an error message or log line.
+        url = f"https://api.telegram.org/bot{self._bot_token}/sendMessage"
+        try:
+            response = requests.post(
+                url,
+                json={"chat_id": user.telegram_chat_id, "text": text},
+                timeout=self._timeout_sec,
+            )
+        except requests.RequestException as exc:
+            # "from None" hides the original exception, whose text contains the URL (and the token).
+            raise ConnectionError(f"Telegram request failed: {type(exc).__name__}") from None
+
+        if response.status_code != 200:
+            description = ""
+            try:
+                description = str(response.json().get("description", ""))
+            except ValueError:
+                pass
+            raise ConnectionError(
+                f"Telegram API returned HTTP {response.status_code} {description}".strip()
+            )
+        try:
+            message_id = response.json()["result"]["message_id"]
+        except (ValueError, KeyError, TypeError):
+            raise ConnectionError("Telegram API returned an unexpected response") from None
+        return f"telegram: sent to {user.name} (message_id={message_id})"
 
 
 class ConsoleNotifier(Notifier):
@@ -93,6 +131,8 @@ class ConsoleNotifier(Notifier):
         PDF Topic: Week 10 Slide 63.
         """
         ...
+        print(f"ALERT: [{alert.rule_type}] {user.name} - {self.clean_message(alert.message)}")
+        return f"console: printed alert for {user.name}"
 
 
 def dispatch_alerts(notifiers: list[Notifier], user: User, alerts: list[Alert]) -> list[str]:
@@ -108,3 +148,14 @@ def dispatch_alerts(notifiers: list[Notifier], user: User, alerts: list[Alert]) 
     PDF Topic: Week 10 Slide 63 (Single loop over list[Notice]).
     """
     ...
+    acknowledgments: list[str] = []
+    for alert in alerts:
+        for notifier in notifiers:
+            try:
+                acknowledgments.append(notifier.send(user, alert))
+            except Exception as exc:  # one broken channel must not stop the others
+                logger.warning(
+                    "%s failed for alert %s (%s): %s",
+                    type(notifier).__name__, alert.id, alert.rule_type, exc,
+                )
+    return acknowledgments

@@ -6,6 +6,8 @@
 import copy
 import itertools
 import os
+import shutil
+import subprocess
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -14,6 +16,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 import psycopg
+from psycopg.types.json import Jsonb
 from models import Alert, FxRate, Game, PriceSnapshot, SaleEvent, Store, User, WishlistItem
 
 
@@ -92,6 +95,17 @@ def export_sql_backup(dsn: str, output_path: Path) -> Path:
     PDF Topic: Week 9 Slides 22 & 25 (Database backup and SQL dump).
     """
     ...
+    if shutil.which("pg_dump") is None:
+        raise RuntimeError("pg_dump is not installed or not on PATH")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    result = subprocess.run(
+        ["pg_dump", "--no-owner", "--file", str(output_path), dsn],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"pg_dump failed (exit code {result.returncode}): {result.stderr.strip()}")
+    return output_path
 
 
 class GameTrackerRepository(ABC):
@@ -332,6 +346,8 @@ class PostgresRepository(GameTrackerRepository):
     Purpose: PostgreSQL implementation of GameTrackerRepository using Psycopg v3 (%s placeholders).
     PDF Topic: Week 9 Slide 36 & Week 10 Slide 78 (SqlOrders pattern).
     """
+    _GAME_COLUMNS = "id, cheapshark_game_id, title, steam_app_id, cheapest_price_ever, cheapest_ever_date"
+    _SNAPSHOT_COLUMNS = "id, game_id, store_id, sale_price, normal_price, savings_pct, source, fetched_at, raw_payload"
 
     def __init__(self, conn: psycopg.Connection) -> None:
         """
@@ -343,10 +359,253 @@ class PostgresRepository(GameTrackerRepository):
         PDF Topic: Week 10 Slide 78.
         """
         ...
+        # Committing is up to the caller (get_db_connection commits when its "with" block ends).
+        self._conn = conn
 
-    # Implement all abstract methods from GameTrackerRepository using parameterized SQL (%s).
-    ...
+    # Implements all abstract methods from GameTrackerRepository using parameterized SQL (%s).
 
+    def upsert_user(self, user: User) -> User:
+        # spent_this_month_try is not written here: User has no public getter for it, so the
+        # column keeps its stored value (0 for a new user).
+        try:
+            with self._conn.transaction():  # savepoint: a failed insert must not poison the outer transaction
+                row = self._conn.execute(
+                    """
+                    INSERT INTO users (name, telegram_chat_id, monthly_budget_try)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (telegram_chat_id) DO UPDATE
+                        SET name = EXCLUDED.name,
+                            monthly_budget_try = EXCLUDED.monthly_budget_try
+                    RETURNING id, name, telegram_chat_id, monthly_budget_try, spent_this_month_try
+                    """,
+                    (user.name, user.telegram_chat_id, user.monthly_budget_try),
+                ).fetchone()
+        except psycopg.errors.IntegrityError as exc:
+            raise ValueError(f"user violates a database constraint: {exc}") from exc
+        return User(*row)
+    
+    def get_user_by_name(self, name: str) -> User | None:
+        row = self._conn.execute(
+            """
+            SELECT id, name, telegram_chat_id, monthly_budget_try, spent_this_month_try
+            FROM users WHERE name = %s
+            """,
+            (name,),
+        ).fetchone()
+        return User(*row) if row is not None else None
+
+    def upsert_stores(self, stores: list[Store]) -> int:
+        with self._conn.cursor() as cur:
+            cur.executemany(
+                """
+                INSERT INTO stores (id, name, is_active) VALUES (%s, %s, %s)
+                ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, is_active = EXCLUDED.is_active
+                """,
+                [(s.id, s.name, s.is_active) for s in stores],
+            )
+        return len(stores)
+
+    def upsert_game(self, game: Game) -> Game:
+        row = self._conn.execute(
+            f"""
+            INSERT INTO games (cheapshark_game_id, title, steam_app_id, cheapest_price_ever, cheapest_ever_date)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (cheapshark_game_id) DO UPDATE
+                SET title = EXCLUDED.title,
+                    steam_app_id = EXCLUDED.steam_app_id,
+                    cheapest_price_ever = EXCLUDED.cheapest_price_ever,
+                    cheapest_ever_date = EXCLUDED.cheapest_ever_date
+            RETURNING {self._GAME_COLUMNS}
+            """,
+            (
+                game.cheapshark_game_id,
+                game.title,
+                game.steam_app_id,
+                game.cheapest_price_ever,
+                game.cheapest_ever_date,
+            ),
+        ).fetchone()
+        return Game(*row)
+
+    def search_games_by_title(self, pattern: str, limit: int = 10) -> list[Game]:
+        # Escape LIKE wildcards so a title such as "100%" is searched literally.
+        escaped = pattern.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        rows = self._conn.execute(
+            f"""
+            SELECT {self._GAME_COLUMNS} FROM games
+            WHERE title ILIKE %s
+            ORDER BY lower(title), id
+            LIMIT %s
+            """,
+            (f"%{escaped}%", limit),
+        ).fetchall()
+        return [Game(*row) for row in rows]
+
+    def add_wishlist_item(self, item: WishlistItem) -> None:
+        try:
+            with self._conn.transaction():
+                self._conn.execute(
+                    """
+                    INSERT INTO wishlist (user_id, game_id, target_price_usd, added_at)
+                    VALUES (%s, %s, %s, COALESCE(%s::timestamptz, now()))
+                    ON CONFLICT (user_id, game_id) DO UPDATE
+                        SET target_price_usd = EXCLUDED.target_price_usd
+                    """,
+                    (item.user_id, item.game_id, item.target_price_usd, item.added_at),
+                )
+        except psycopg.errors.ForeignKeyViolation as exc:
+            raise LookupError(
+                f"unknown user_id {item.user_id} or game_id {item.game_id}"
+            ) from exc
+
+    def remove_wishlist_item(self, user_id: int, game_id: int) -> bool:
+        cur = self._conn.execute(
+            "DELETE FROM wishlist WHERE user_id = %s AND game_id = %s",
+            (user_id, game_id),
+        )
+        return cur.rowcount > 0
+
+    def get_wishlist_for_user(self, user_id: int) -> list[tuple[Game, WishlistItem]]:
+        rows = self._conn.execute(
+            """
+            SELECT g.id, g.cheapshark_game_id, g.title, g.steam_app_id,
+                   g.cheapest_price_ever, g.cheapest_ever_date,
+                   w.user_id, w.game_id, w.target_price_usd, w.added_at
+            FROM wishlist w
+            JOIN games g ON g.id = w.game_id
+            WHERE w.user_id = %s
+            ORDER BY lower(g.title), g.id
+            """,
+            (user_id,),
+        ).fetchall()
+        return [(Game(*row[:6]), WishlistItem(*row[6:])) for row in rows]
+
+    def get_users_wanting_game(self, game_id: int) -> list[tuple[User, WishlistItem]]:
+        rows = self._conn.execute(
+            """
+            SELECT u.id, u.name, u.telegram_chat_id, u.monthly_budget_try, u.spent_this_month_try,
+                   w.user_id, w.game_id, w.target_price_usd, w.added_at
+            FROM wishlist w
+            JOIN users u ON u.id = w.user_id
+            WHERE w.game_id = %s
+            ORDER BY u.id
+            """,
+            (game_id,),
+        ).fetchall()
+        return [(User(*row[:5]), WishlistItem(*row[5:])) for row in rows]
+
+    def insert_price_snapshot(self, snapshot: PriceSnapshot) -> PriceSnapshot:
+        row = self._conn.execute(
+            """
+            INSERT INTO price_snapshots
+                (game_id, store_id, sale_price, normal_price, savings_pct, source, fetched_at, raw_payload)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
+            """,
+            (
+                snapshot.game_id,
+                snapshot.store_id,
+                snapshot.sale_price,
+                snapshot.normal_price,
+                snapshot.savings_pct,
+                snapshot.source,
+                snapshot.fetched_at,
+                Jsonb(snapshot.raw_payload),
+            ),
+        ).fetchone()
+        return replace(snapshot, id=row[0])
+
+    def get_average_price_last_days(self, game_id: int, days: int = 30) -> Decimal | None:
+        row = self._conn.execute(
+            """
+            SELECT AVG(sale_price)
+            FROM price_snapshots
+            WHERE game_id = %s AND fetched_at >= now() - make_interval(days => %s)
+            """,
+            (game_id, days),
+        ).fetchone()
+        return row[0]  # AVG over zero rows is NULL -> None
+
+    def get_latest_snapshots_by_store(self, game_id: int) -> list[tuple[Store, PriceSnapshot]]:
+        rows = self._conn.execute(
+            """
+            SELECT s.id, s.name, s.is_active,
+                   p.id, p.game_id, p.store_id, p.sale_price, p.normal_price,
+                   p.savings_pct, p.source, p.fetched_at, p.raw_payload
+            FROM latest_store_prices p
+            JOIN stores s ON s.id = p.store_id
+            WHERE p.game_id = %s AND s.is_active
+            ORDER BY s.id
+            """,
+            (game_id,),
+        ).fetchall()
+        return [(Store(*row[:3]), PriceSnapshot(*row[3:])) for row in rows]
+
+    def save_fx_rate(self, rate: FxRate) -> FxRate:
+        row = self._conn.execute(
+            """
+            INSERT INTO fx_rates (currency_code, buying, selling, source, fetched_at)
+            VALUES (%s, %s, %s, %s, %s)
+            RETURNING id
+            """,
+            (rate.currency_code, rate.buying, rate.selling, rate.source, rate.fetched_at),
+        ).fetchone()
+        return replace(rate, id=row[0])
+
+    def get_latest_fx_rate(self, currency_code: str = "USD") -> FxRate | None:
+        row = self._conn.execute(
+            """
+            SELECT id, currency_code, buying, selling, source, fetched_at
+            FROM fx_rates
+            WHERE currency_code = %s
+            ORDER BY fetched_at DESC, id DESC
+            LIMIT 1
+            """,
+            (currency_code,),
+        ).fetchone()
+        return FxRate(*row) if row is not None else None
+
+    def upsert_sale_events(self, events: list[SaleEvent]) -> int:
+        with self._conn.cursor() as cur:
+            cur.executemany(
+                """
+                INSERT INTO sale_events (name, start_date, end_date, source_url)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (name, start_date) DO UPDATE
+                    SET end_date = EXCLUDED.end_date, source_url = EXCLUDED.source_url
+                """,
+                [(e.name, e.start_date, e.end_date, e.source_url) for e in events],
+            )
+        return len(events)
+
+    def get_upcoming_sale_events(self, from_date: datetime, within_days: int = 10) -> list[SaleEvent]:
+        window_start = from_date.date()
+        window_end = window_start + timedelta(days=within_days)
+        rows = self._conn.execute(
+            """
+            SELECT id, name, start_date, end_date, source_url
+            FROM sale_events
+            WHERE end_date >= %s AND start_date <= %s
+            ORDER BY start_date, id
+            """,
+            (window_start, window_end),
+        ).fetchall()
+        return [SaleEvent(*row) for row in rows]
+
+    def record_alert_if_new(self, alert: Alert) -> Alert | None:
+        row = self._conn.execute(
+            """
+            INSERT INTO alerts (user_id, game_id, snapshot_id, rule_type, message, sent_at)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON CONFLICT (user_id, rule_type, snapshot_id) DO NOTHING
+            RETURNING id
+            """,
+            (alert.user_id, alert.game_id, alert.snapshot_id, alert.rule_type, alert.message, alert.sent_at),
+        ).fetchone()
+        if row is None:  # the conflict clause skipped the insert: this alert already existed
+            return None
+        return replace(alert, id=row[0])
+    
 
 class InMemoryRepository(GameTrackerRepository):
     """
