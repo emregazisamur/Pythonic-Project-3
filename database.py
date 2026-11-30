@@ -113,6 +113,17 @@ class GameTrackerRepository(ABC):
     Purpose: Abstract repository interface decoupling business rules from storage engines.
     PDF Topic: Week 10 Slides 76-79 (Repository pattern).
     """
+    @abstractmethod
+    def get_all_users(self) -> list[User]:
+        """
+        Purpose: Returns every registered user ordered by ID (used by the price-check cycle).
+        Args: None.
+        Returns:
+            list[User]: All users, possibly empty.
+        Raises: None.
+        PDF Topic: Week 10 Slide 77 (Repository returning entity lists).
+        """
+        ...
 
     @abstractmethod
     def upsert_user(self, user: User) -> User:
@@ -394,6 +405,15 @@ class PostgresRepository(GameTrackerRepository):
         ).fetchone()
         return User(*row) if row is not None else None
 
+    def get_all_users(self) -> list[User]:
+        rows = self._conn.execute(
+            """
+            SELECT id, name, telegram_chat_id, monthly_budget_try, spent_this_month_try
+            FROM users ORDER BY id
+            """
+        ).fetchall()
+        return [User(*row) for row in rows]
+
     def upsert_stores(self, stores: list[Store]) -> int:
         with self._conn.cursor() as cur:
             cur.executemany(
@@ -658,6 +678,9 @@ class InMemoryRepository(GameTrackerRepository):
             if user.name == name:
                 return copy.copy(user)
         return None
+
+    def get_all_users(self) -> list[User]:
+        return [copy.copy(u) for u in sorted(self._users.values(), key=lambda u: u.id)]
 
     def upsert_stores(self, stores: list[Store]) -> int:
         for store in stores:
