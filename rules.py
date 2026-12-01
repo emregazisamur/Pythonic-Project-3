@@ -33,12 +33,6 @@ RuleStrategy = Callable[[RuleContext], Alert | None]
 def rule_buy_now(ctx: RuleContext) -> Alert | None:
     """
     Purpose: Triggers 'buy_now' alert if current sale_price is within 5% of (or below) cheapest_price_ever.
-    Args:
-        ctx (RuleContext): Evaluation context.
-    Returns:
-        Alert | None: Candidate Alert if triggered, otherwise None.
-    Raises: None.
-    PDF Topic: Week 10 Slide 74 (Strategy function).
     """
     ...
     snap = ctx.latest_snapshot
@@ -54,8 +48,8 @@ def rule_buy_now(ctx: RuleContext) -> Alert | None:
         snapshot_id=snap.id,
         rule_type="buy_now",
         message=(
-            f"{ctx.game.title}: şu an ${snap.sale_price:.2f}. "
-            f"Bilinen en düşük fiyat ${lowest:.2f}; şimdi almak için iyi bir zaman." #HAS TO BE TRANSLATED TO ENGLISH
+            f"{ctx.game.title} is now ${snap.sale_price:.2f} "
+            f"(historical lowest: ${lowest:.2f}). Great time to buy!"
         ),
     )
 
@@ -63,12 +57,6 @@ def rule_buy_now(ctx: RuleContext) -> Alert | None:
 def rule_fake_discount(ctx: RuleContext) -> Alert | None:
     """
     Purpose: Triggers 'fake_discount' warning if a deal claims savings but exceeds the 30-day SQL AVG price.
-    Args:
-        ctx (RuleContext): Evaluation context.
-    Returns:
-        Alert | None: Warning Alert if fake discount detected, otherwise None.
-    Raises: None.
-    PDF Topic: Week 9 SQL AVG + Week 10 Slide 74 (Strategy function).
     """
     ...
     snap = ctx.latest_snapshot
@@ -84,20 +72,15 @@ def rule_fake_discount(ctx: RuleContext) -> Alert | None:
         snapshot_id=snap.id,
         rule_type="fake_discount",
         message=(
-            f"{ctx.game.title}: indirimli görünüyor ama ${snap.sale_price:.2f}, "
-            f"son 30 günün ortalamasi olan ${average:.2f} değerinin üstünde. Sahte indirim olabilir."),
+            f"{ctx.game.title} shows a discount at ${snap.sale_price:.2f}, "
+            f"but this is higher than its 30-day average (${average:.2f}). Possible fake discount."
+        ),
     )
 
 
 def rule_cheapest_store(ctx: RuleContext) -> Alert | None:
     """
     Purpose: Compares active stores and alerts when latest_snapshot offers the lowest price across all stores.
-    Args:
-        ctx (RuleContext): Evaluation context.
-    Returns:
-        Alert | None: Alert highlighting the cheapest store, or None.
-    Raises: None.
-    PDF Topic: Week 10 Slide 74 (Strategy function).
     """
     ...
     snap = ctx.latest_snapshot
@@ -116,19 +99,13 @@ def rule_cheapest_store(ctx: RuleContext) -> Alert | None:
         game_id=ctx.game.id,
         snapshot_id=snap.id,
         rule_type="cheapest_store",
-        message=f"{ctx.game.title}: {store_name} şu an ${snap.sale_price:.2f} ile tüm mağazaların en ucuzu.",
+        message=f"{ctx.game.title} is cheapest on {store_name} right now at ${snap.sale_price:.2f}.",
     )
 
 
 def rule_budget_exceeded(ctx: RuleContext) -> Alert | None:
     """
     Purpose: Converts USD sale price to TRY and warns if it exceeds user.remaining_budget_try.
-    Args:
-        ctx (RuleContext): Evaluation context.
-    Returns:
-        Alert | None: Budget warning Alert if exceeded, otherwise None.
-    Raises: None.
-    PDF Topic: Week 10 Slides 59-60 (Encapsulated remaining_budget_try) & Slide 74.
     """
     ...
     snap = ctx.latest_snapshot
@@ -143,20 +120,15 @@ def rule_budget_exceeded(ctx: RuleContext) -> Alert | None:
         snapshot_id=snap.id,
         rule_type="budget_exceeded",
         message=(
-            f"{ctx.game.title} yaklaşık ₺{price_try:.2f}; "
-            f"bu ay kalan bütçen ₺{remaining:.2f}. Bütçeni aşıyor."),
+            f"{ctx.game.title} costs ~₺{price_try:.2f}, exceeding your remaining "
+            f"monthly budget of ₺{remaining:.2f}."
+        ),   
     )
 
 
 def rule_wait_for_sale(ctx: RuleContext) -> Alert | None:
     """
     Purpose: Advises waiting if a scraped major Steam sale starts within 10 days and price is not at all-time low.
-    Args:
-        ctx (RuleContext): Evaluation context.
-    Returns:
-        Alert | None: 'wait_for_sale' Alert if major sale is imminent, otherwise None.
-    Raises: None.
-    PDF Topic: Week 10 Slide 74 (Strategy) & Web Scraping integration.
     """
     ...
     snap = ctx.latest_snapshot
@@ -180,20 +152,15 @@ def rule_wait_for_sale(ctx: RuleContext) -> Alert | None:
         snapshot_id=snap.id,
         rule_type="wait_for_sale",
         message=(
-            f"{ctx.game.title}: {event.name} {days_left} gün sonra başlıyor "
-            f"({event.start_date:%d/%m/%Y}). Beklemek daha ucuza gelebilir."),
+            f"{ctx.game.title}: {event.name} starts in {days_left} day(s) "
+            f"({event.start_date:%d/%m/%Y}). Consider waiting for a deeper discount."
+        ),
     )
 
 
 def rule_group_deal(ctx: RuleContext) -> Alert | None:
     """
     Purpose: Triggers a shared group alert when at least 3 group members wish for the same discounted game.
-    Args:
-        ctx (RuleContext): Evaluation context.
-    Returns:
-        Alert | None: 'group_deal' Alert if threshold >= 3 is met, otherwise None.
-    Raises: None.
-    PDF Topic: Week 9 Slide 28 (Set membership) & Slide 31 (Reverse wishlist JOIN).
     """
     ...
     snap = ctx.latest_snapshot
@@ -209,20 +176,15 @@ def rule_group_deal(ctx: RuleContext) -> Alert | None:
         snapshot_id=snap.id,
         rule_type="group_deal",
         message=(
-            f"{ctx.game.title}: {len(wanting_user_ids)} kişi bu oyunu istiyor ve şu an indirimde "
-            f"(${snap.sale_price:.2f}). Grup alimi için uygun."),
+            f"{ctx.game.title} is wanted by {len(wanting_user_ids)} group members and is "
+            f"on sale now for ${snap.sale_price:.2f}!"
+        ),
     )
 
 
 def rule_target_price(ctx: RuleContext) -> Alert | None:
     """
     Purpose: Triggers 'target_price' alert when sale_price <= wishlist_item.target_price_usd.
-    Args:
-        ctx (RuleContext): Evaluation context.
-    Returns:
-        Alert | None: Target-reached Alert or None.
-    Raises: None.
-    PDF Topic: Week 10 Slide 74 (Strategy function).
     """
     ...
     snap = ctx.latest_snapshot
@@ -236,8 +198,9 @@ def rule_target_price(ctx: RuleContext) -> Alert | None:
         snapshot_id=snap.id,
         rule_type="target_price",
         message=(
-            f"{ctx.game.title}: hedef fiyatina ulaşti (${target:.2f}); "
-            f"şu an ${snap.sale_price:.2f}."),
+            f"{ctx.game.title} reached your target price of ${target:.2f} "
+            f"(current price: ${snap.sale_price:.2f})."
+        ),
     )
 
 
@@ -259,14 +222,6 @@ def evaluate_rules(
 ) -> list[Alert]:
     """
     Purpose: Executes selected rule strategies from RULES and persists non-duplicate alerts via repository.
-    Args:
-        ctx (RuleContext): Evaluation context.
-        selected_rule_names (list[str] | None): Subset of rule keys to run (runs all RULES if None).
-    Returns:
-        list[Alert]: Newly persisted, deduplicated Alert objects.
-    Raises:
-        KeyError: If an unknown rule name is passed in selected_rule_names.
-    PDF Topic: Week 10 Slides 75 & 77 (Dictionary strategy dispatch + repository-backed rule execution).
     """
     ...
     names = list(RULES) if selected_rule_names is None else selected_rule_names

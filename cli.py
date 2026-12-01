@@ -1,5 +1,4 @@
 # Module: cli.py
-# Open task pool: Any team member can implement reporting formatters, scheduler loop, or CLI handlers.
 # Covered PDF Topics: Week 10 - @singledispatch, @overload, default params, Duck typing (write()), CLI entry point
 #                     Mandatory topics - Automation & Scheduling
 
@@ -8,6 +7,7 @@ import logging
 import os
 import sys
 import time
+import difflib
 from collections.abc import Sequence
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -44,7 +44,6 @@ logger = logging.getLogger(__name__)
 class TextWritable(Protocol):
     """
     Purpose: Structural protocol for any stream supporting write(str) (file, StringIO, sys.stdout).
-    PDF Topic: Week 10 Slide 65 (Duck typing).
     """
 
     def write(self, text: str) -> int:
@@ -55,27 +54,12 @@ class TextWritable(Protocol):
 def format_cell(value: object) -> str:
     """
     Purpose: Formats a report cell value based on its runtime type.
-    Args:
-        value (object): Cell value of any type.
-    Returns:
-        str: Formatted string representation.
-    Raises: None.
-    PDF Topic: Week 10 Slides 69 & 72 (@singledispatch runtime dispatch).
     """
     return str(value)
 
 
 @format_cell.register(Money)
 def _format_money_cell(value: Money) -> str:
-    """
-    Purpose: Formats Money instances with currency symbols (e.g., '$7.49' or '₺258.40').
-    Args:
-        value (Money): Monetary value.
-    Returns:
-        str: Formatted currency string.
-    Raises: None.
-    PDF Topic: Week 10 Slide 69 (@singledispatch registration).
-    """
     symbols = {"USD": "$", "TRY": "₺"}
     symbol = symbols.get(value.currency, f"{value.currency} ")
     return f"{symbol}{value.amount:.2f}"
@@ -84,15 +68,6 @@ def _format_money_cell(value: Money) -> str:
 @format_cell.register(datetime)
 @format_cell.register(date)
 def _format_date_cell(value: date | datetime) -> str:
-    """
-    Purpose: Formats date/datetime objects as DD/MM/YYYY.
-    Args:
-        value (date | datetime): Date value.
-    Returns:
-        str: Formatted date string (e.g., '28/11/2026').
-    Raises: None.
-    PDF Topic: Week 10 Slide 69 (date_cell example).
-    """
     return value.strftime("%d/%m/%Y")
 
 
@@ -109,15 +84,6 @@ def convert_usd_to_try(value: Decimal, fx_rate: FxRate, prefix: str = "") -> Dec
 def convert_usd_to_try(value: Money | Decimal, fx_rate: FxRate, prefix: str = "") -> Money | Decimal:
     """
     Purpose: Converts a USD value into TRY using fx_rate.selling while preserving input type.
-    Args:
-        value (Money | Decimal): USD amount to convert.
-        fx_rate (FxRate): Active exchange rate.
-        prefix (str): Optional label prefix (default parameter).
-    Returns:
-        Money | Decimal: TRY Money if input was Money, otherwise Decimal.
-    Raises:
-        ValueError: If Money currency is not 'USD'.
-    PDF Topic: Week 10 Slides 66-68 & 72 (Default parameters + @overload static signatures).
     """
     cent = Decimal("0.01")
     if isinstance(value, Money):
@@ -134,20 +100,12 @@ def write_wishlist_report(
 ) -> None:
     """
     Purpose: Writes formatted report rows to any duck-typed text stream implementing write().
-    Args:
-        stream (TextWritable): Destination stream (sys.stdout, open file, or io.StringIO).
-        rows (list[dict[str, object]]): Table rows to format with format_cell().
-        title (str): Report header title.
-    Returns: None.
-    Raises:
-        OSError: If writing to a file stream fails.
-    PDF Topic: Week 10 Slide 65 (Duck typing with StringIO or file).
     """
     stream.write(f"{title}\n{'=' * len(title)}\n")
     if not rows:
         stream.write("(no rows)\n")
         return
-    columns = list(dict.fromkeys(key for row in rows for key in row))  # keeps first-seen order
+    columns = list(dict.fromkeys(key for row in rows for key in row))
     cells = [[format_cell(row.get(column, "")) for column in columns] for row in rows]
     widths = [max(len(column), *(len(line[i]) for line in cells)) for i, column in enumerate(columns)]
 
@@ -161,11 +119,10 @@ def write_wishlist_report(
 
 
 # ---------------------------------------------------------------------------
-# Price-check cycle helpers (private)
+# Price-check cycle helpers
 # ---------------------------------------------------------------------------
 
 def _get_fx_rate(repo: GameTrackerRepository, now: datetime) -> FxRate | None:
-    """Cache-aside lookup: fresh cached rate, else fetch and store, else fall back to a stale rate."""
     cached = repo.get_latest_fx_rate("USD")
     if cached is not None and not cached.is_expired(now):
         return cached
@@ -173,13 +130,12 @@ def _get_fx_rate(repo: GameTrackerRepository, now: datetime) -> FxRate | None:
         return repo.save_fx_rate(fetch_usd_try_rate())
     except ConnectionError as exc:
         logger.warning("Could not refresh the USD/TRY rate: %s", exc)
-        return cached  # an old rate is better than none (None if the cache was empty)
+        return cached
 
 
 def _refresh_stores(repo: GameTrackerRepository, sources: list[PriceSource]) -> None:
-    """Loads storefronts from the first source that offers them (prices reference stores by foreign key)."""
     for source in sources:
-        fetch_stores = getattr(source, "fetch_stores", None)  # duck typing: only CheapShark has it
+        fetch_stores = getattr(source, "fetch_stores", None)
         if fetch_stores is None:
             continue
         try:
@@ -194,18 +150,13 @@ def _refresh_game(
     sources: list[PriceSource],
     game: Game,
 ) -> tuple[Game, list[PriceSnapshot]] | None:
-    """
-    Fetches current prices for one game from every source and stores the ones that changed.
-    Returns (updated game, one stored snapshot per store with a current deal), or None if nothing was fetched.
-    A price that did not change keeps its old snapshot, so its alerts are not repeated on every cycle.
-    """
     known = {snap.store_id: snap for _, snap in repo.get_latest_snapshots_by_store(game.id)}
     current_snapshots: dict[int, PriceSnapshot] = {}
     current_game = game
     for source in sources:
         try:
             current_game, fetched = source.fetch_game_prices(current_game)
-        except (ConnectionError, ValueError, OSError) as exc:  # one failing source/game must not stop the rest
+        except (ConnectionError, ValueError, OSError) as exc:
             logger.warning("%s failed for %r: %s", source.source_name, game.title, exc)
             continue
         for snap in fetched:
@@ -221,7 +172,7 @@ def _refresh_game(
             current_snapshots[snap.store_id] = known[snap.store_id]
     if not current_snapshots:
         return None
-    if current_game != game:  # e.g. cheapest_price_ever learned from the API
+    if current_game != game:
         current_game = repo.upsert_game(current_game)
     return current_game, list(current_snapshots.values())
 
@@ -234,15 +185,6 @@ def run_price_check_cycle(
 ) -> int:
     """
     Purpose: Executes one full fetch-evaluate-notify cycle with TTL exchange-rate cache check.
-    Args:
-        repo (GameTrackerRepository): Storage repository.
-        sources (list[PriceSource]): Polymorphic price sources.
-        notifiers (list[Notifier]): Polymorphic notification channels.
-        now (datetime | None): Optional timestamp override for deterministic tests.
-    Returns:
-        int: Count of newly generated unique alerts.
-    Raises: None (isolates per-game API errors so remaining games still process).
-    PDF Topic: Week 9 Slides 16 & 41 (Transaction + TTL cache) & Week 10 Slide 63.
     """
     now = now if now is not None else datetime.now(timezone.utc)
     rate = _get_fx_rate(repo, now)
@@ -251,7 +193,7 @@ def run_price_check_cycle(
         return 0
     _refresh_stores(repo, sources)
 
-    fetched: dict[int, tuple[Game, list[PriceSnapshot]] | None] = {}  # each game is fetched once per cycle
+    fetched: dict[int, tuple[Game, list[PriceSnapshot]] | None] = {}
     new_alerts = 0
     for user in repo.get_all_users():
         user_alerts = []
@@ -262,7 +204,7 @@ def run_price_check_cycle(
             if fresh is None:
                 continue
             fresh_game, snapshots = fresh
-            best = min(snapshots, key=lambda s: (s.sale_price, s.store_id))  # rules judge the best current deal
+            best = min(snapshots, key=lambda s: (s.sale_price, s.store_id))
             ctx = RuleContext(repo, user, fresh_game, item, best, snapshots, rate, now)
             user_alerts.extend(evaluate_rules(ctx))
         if user_alerts:
@@ -278,14 +220,6 @@ def start_periodic_scheduler(
 ) -> None:
     """
     Purpose: Runs run_price_check_cycle repeatedly at fixed intervals until interrupted.
-    Args:
-        interval_minutes (int): Wait interval between runs (minimum 1 minute).
-        sources (list[PriceSource]): Price sources.
-        notifiers (list[Notifier]): Notification channels.
-    Returns: None.
-    Raises:
-        ValueError: If interval_minutes < 1.
-    PDF Topic: Mandatory topic - Automation & Scheduling.
     """
     if interval_minutes < 1:
         raise ValueError("interval_minutes must be at least 1")
@@ -293,11 +227,10 @@ def start_periodic_scheduler(
     try:
         while True:
             try:
-                # A new connection (and transaction) per cycle: a failed cycle rolls back cleanly.
                 with get_db_connection() as conn:
                     count = run_price_check_cycle(PostgresRepository(conn), sources, notifiers)
                 print(f"[{datetime.now():%d/%m/%Y %H:%M}] cycle finished: {count} new alert(s)")
-            except Exception as exc:  # database down etc.: report it and try again next interval
+            except Exception as exc:
                 logger.error("Price check cycle failed: %s", exc)
             time.sleep(interval_minutes * 60)
     except KeyboardInterrupt:
@@ -305,11 +238,13 @@ def start_periodic_scheduler(
 
 
 # ---------------------------------------------------------------------------
-# Command handlers (private): each takes (args, repo) and returns an exit code
+# Helpers & Simplified Command Handlers
 # ---------------------------------------------------------------------------
 
 def _user_agent() -> str:
-    return os.environ.get("CHEAPSHARK_USER_AGENT", "GameHunt/1.0 (university course project)")
+    return os.environ.get("USER_AGENT") or os.environ.get(
+        "CHEAPSHARK_USER_AGENT", "GameSalesHunter/1.0 (university course project)"
+    )
 
 
 def _build_sources(args: argparse.Namespace) -> list[PriceSource]:
@@ -331,7 +266,7 @@ def _build_notifiers(console_only: bool = False) -> list[Notifier]:
 
 def _parse_decimal(text: str, label: str) -> Decimal:
     try:
-        value = Decimal(text)
+        value = Decimal(text.strip())
     except InvalidOperation:
         raise ValueError(f"{label} must be a number, got {text!r}") from None
     if not value.is_finite():
@@ -339,10 +274,25 @@ def _parse_decimal(text: str, label: str) -> Decimal:
     return value
 
 
-def _require_user(repo: GameTrackerRepository, name: str) -> User:
-    user = repo.get_user_by_name(name)
+def _resolve_user(repo: GameTrackerRepository, name: str | None) -> User:
+    """Finds user by name, auto-selects if only 1 user exists, or prompts interactively."""
+    if name:
+        user = repo.get_user_by_name(name.strip())
+        if user is None:
+            raise LookupError(f"unknown user {name!r}; run 'python cli.py register' first")
+        return user
+
+    users = repo.get_all_users()
+    if not users:
+        raise LookupError("no users registered yet; run 'python cli.py register' first")
+    if len(users) == 1:
+        return users[0]
+
+    names = ", ".join(u.name for u in users)
+    chosen = input(f"Select user ({names}): ").strip()
+    user = repo.get_user_by_name(chosen)
     if user is None:
-        raise LookupError(f"unknown user {name!r}; create it first with the 'user' command")
+        raise LookupError(f"unknown user {chosen!r}")
     return user
 
 
@@ -359,51 +309,125 @@ def _cmd_init_db(args: argparse.Namespace, _repo: GameTrackerRepository | None) 
     return 0
 
 
-def _cmd_user(args: argparse.Namespace, repo: GameTrackerRepository) -> int:
+def _cmd_register(args: argparse.Namespace, repo: GameTrackerRepository) -> int:
+    """Simplified user registration with interactive prompts and automatic Telegram chat_id linking."""
+    name = (args.name or input("Enter your name: ")).strip()
+    if not name:
+        raise ValueError("name cannot be empty")
+
+    budget_raw = args.budget if args.budget is not None else input("Monthly gaming budget (TRY): ")
+    budget = _parse_decimal(budget_raw, "budget")
+
+    chat_id = args.chat_id
+    if chat_id is None:
+        existing = repo.get_user_by_name(name)
+        if existing is not None:
+            chat_id = existing.telegram_chat_id
+            print(f"Using existing linked Telegram chat_id={chat_id} for {name}.")
+        else:
+            token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+            if not token:
+                raise EnvironmentError("TELEGRAM_BOT_TOKEN is missing in .env; pass --chat-id manually.")
+            chat_id = TelegramNotifier(token).link_chat_id(timeout_sec=args.timeout)
+
+    user = repo.upsert_user(User(None, name, chat_id, budget))
+    print(f"Saved profile: {user.name} (budget: {format_cell(Money(budget, 'TRY'))}, chat_id: {user.telegram_chat_id})")
+    return 0
+
+
+def _cmd_legacy_user(args: argparse.Namespace, repo: GameTrackerRepository) -> int:
+    """Backward-compatible handler for: python cli.py user <name> <chat_id> <budget>."""
     budget = _parse_decimal(args.budget, "budget")
     user = repo.upsert_user(User(None, args.name, args.chat_id, budget))
     print(f"Saved user {user.name} (id={user.id}), monthly budget {format_cell(Money(budget, 'TRY'))}")
     return 0
 
+def _search_with_typo_fallback(
+    title: str,
+    repo: GameTrackerRepository,
+) -> tuple[Game, list[Game]]:
+    """Searches CheapShark; if empty, retries with longest token and fuzzy-matches via difflib."""
+    source = CheapSharkSource(_user_agent())
+    try:
+        candidates = source.search_game(title)
+    except ConnectionError as exc:
+        logger.warning("CheapShark search failed (%s); searching saved games only", exc)
+        candidates = repo.search_games_by_title(title)
 
-def _cmd_wish(args: argparse.Namespace, repo: GameTrackerRepository) -> int:
-    user = _require_user(repo, args.user)
-    title = args.title.strip()
-    if args.remove:
-        wished = [game for game, _ in repo.get_wishlist_for_user(user.id) if title.casefold() in game.title.casefold()]
-        exact = [game for game in wished if game.title.casefold() == title.casefold()]
-        matches = exact or wished
-        if not matches:
-            raise LookupError(f"{title!r} is not on {user.name}'s wishlist")
-        if len(matches) > 1:
-            raise ValueError("ambiguous title, matches: " + ", ".join(game.title for game in matches))
-        repo.remove_wishlist_item(user.id, matches[0].id)
-        print(f"Removed {matches[0].title} from {user.name}'s wishlist")
-        return 0
+    if candidates:
+        chosen = next((g for g in candidates if g.title.casefold() == title.casefold()), candidates[0])
+        return chosen, candidates
+
+    tokens = [w for w in title.split() if len(w) >= 3]
+    if tokens:
+        longest_word = max(tokens, key=len)
+        try:
+            broad = source.search_game(longest_word)
+        except ConnectionError:
+            broad = repo.search_games_by_title(longest_word)
+
+        if broad:
+            title_map = {g.title.casefold(): g for g in broad}
+            close = difflib.get_close_matches(title.casefold(), title_map.keys(), n=4, cutoff=0.45)
+            ranked = [title_map[k] for k in close] if close else broad[:4]
+            suggestion = ranked[0]
+            answer = input(
+                f"No exact match for {title!r}. Did you mean '{suggestion.title}'? [Y/n]: "
+            ).strip().lower()
+            if answer in ("", "y", "yes", "e", "evet"):
+                return suggestion, ranked
+
+    raise LookupError(f"no game found for {title!r}")
+
+
+def _cmd_add(args: argparse.Namespace, repo: GameTrackerRepository) -> int:
+    """Simplified command to add a game to a user's wishlist."""
+    user = _resolve_user(repo, args.user)
+    title = (args.title or input("Game title to add: ")).strip()
+    if not title:
+        raise ValueError("game title cannot be empty")
 
     target = _parse_decimal(args.target, "target price") if args.target is not None else None
     if target is not None and target <= 0:
         raise ValueError("target price must be greater than 0")
-    try:
-        candidates = CheapSharkSource(_user_agent()).search_game(title)
-    except ConnectionError as exc:
-        logger.warning("CheapShark search failed (%s); searching saved games only", exc)
-        candidates = repo.search_games_by_title(title)
-    if not candidates:
-        raise LookupError(f"no game found for {title!r}")
-    chosen = next((g for g in candidates if g.title.casefold() == title.casefold()), candidates[0])
+
+    chosen, candidates = _search_with_typo_fallback(title, repo)
+
     saved = next(
         (g for g in repo.search_games_by_title(chosen.title, limit=50)
          if g.cheapshark_game_id == chosen.cheapshark_game_id),
         None,
     )
-    game = saved if saved is not None else repo.upsert_game(chosen)  # keep stored price metadata if we have it
+    game = saved if saved is not None else repo.upsert_game(chosen)
     repo.add_wishlist_item(WishlistItem(user.id, game.id, target))
-    print(f"Added {game.title} to {user.name}'s wishlist" + (f" (target {format_cell(Money(target, 'USD'))})" if target else ""))
+    print(f"Added '{game.title}' to {user.name}'s wishlist" + (f" (target: {format_cell(Money(target, 'USD'))})" if target else ""))
     others = [g.title for g in candidates if g is not chosen][:3]
     if others:
-        print("Other matches (refine the title to pick one): " + "; ".join(others))
+        print("Other matches: " + "; ".join(others))
     return 0
+
+
+def _cmd_remove(args: argparse.Namespace, repo: GameTrackerRepository) -> int:
+    """Simplified command to remove a game from a user's wishlist."""
+    user = _resolve_user(repo, args.user)
+    title = (args.title or input("Game title to remove: ")).strip()
+    wished = [game for game, _ in repo.get_wishlist_for_user(user.id) if title.casefold() in game.title.casefold()]
+    exact = [game for game in wished if game.title.casefold() == title.casefold()]
+    matches = exact or wished
+    if not matches:
+        raise LookupError(f"{title!r} is not on {user.name}'s wishlist")
+    if len(matches) > 1:
+        raise ValueError("ambiguous title, matches: " + ", ".join(game.title for game in matches))
+    repo.remove_wishlist_item(user.id, matches[0].id)
+    print(f"Removed '{matches[0].title}' from {user.name}'s wishlist")
+    return 0
+
+
+def _cmd_wish(args: argparse.Namespace, repo: GameTrackerRepository) -> int:
+    """Backward-compatible wrapper around add/remove."""
+    if args.remove:
+        return _cmd_remove(args, repo)
+    return _cmd_add(args, repo)
 
 
 def _cmd_fetch(args: argparse.Namespace, repo: GameTrackerRepository) -> int:
@@ -434,7 +458,7 @@ def _cmd_check(args: argparse.Namespace, repo: GameTrackerRepository) -> int:
 
 
 def _cmd_report(args: argparse.Namespace, repo: GameTrackerRepository) -> int:
-    user = _require_user(repo, args.user)
+    user = _resolve_user(repo, args.user)
     rate = repo.get_latest_fx_rate("USD")
     rows: list[dict[str, object]] = []
     for game, item in repo.get_wishlist_for_user(user.id):
@@ -451,7 +475,7 @@ def _cmd_report(args: argparse.Namespace, repo: GameTrackerRepository) -> int:
         })
     title = f"Wishlist report for {user.name}"
     if args.output:
-        with open(args.output, "w", encoding="utf-8") as stream:  # a file works just like sys.stdout
+        with open(args.output, "w", encoding="utf-8") as stream:
             write_wishlist_report(stream, rows, title)
         print(f"Report written to {args.output}")
     else:
@@ -482,90 +506,144 @@ def _cmd_backup(args: argparse.Namespace, _repo: GameTrackerRepository | None) -
     return 0
 
 
+def _interactive_menu() -> int:
+    """Friendly interactive menu when 'python cli.py' is launched with no arguments."""
+    while True:
+        print("\n=== Game Sales Hunter ===")
+        print("1) Register / Update Profile (Auto Telegram Link)")
+        print("2) Add Game to Wishlist")
+        print("3) Remove Game from Wishlist")
+        print("4) Check Prices & Send Alerts Now")
+        print("5) Start Auto-Watcher (Periodic Alerts)")
+        print("6) Show Wishlist Report")
+        print("0) Exit")
+        try:
+            choice = input("Choose an option: ").strip()
+        except (KeyboardInterrupt, EOFError):
+            print("\nExiting Game Sales Hunter. Goodbye!")
+            return 0
+
+        if choice == "0":
+            print("Goodbye!")
+            return 0
+        try:
+            if choice == "1":
+                main(["register"])
+            elif choice == "2":
+                title = input("Game title: ").strip()
+                target = input("Target price in USD (optional, press Enter to skip): ").strip()
+                cmd = ["add", title] + (["--target", target] if target else [])
+                main(cmd)
+            elif choice == "3":
+                title = input("Game title to remove: ").strip()
+                main(["remove", title])
+            elif choice == "4":
+                main(["check"])
+            elif choice == "5":
+                mins = input("Check interval in minutes [15]: ").strip() or "15"
+                main(["watch", "--interval", mins])
+            elif choice == "6":
+                main(["report"])
+            else:
+                print("Invalid choice, try again.")
+        except (KeyboardInterrupt, EOFError):
+            print("\nAction cancelled. Returned to main menu.")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    """
-    Purpose: Builds CLI subcommands (init-db, user, wish, fetch, check, report, scrape-sales, run-scheduler, backup).
-    Args: None.
-    Returns:
-        argparse.ArgumentParser: Configured CLI parser.
-    Raises: None.
-    PDF Topic: Week 10 Slides 80-81 (CLI entry point).
-    """
-    parser = argparse.ArgumentParser(prog="cli.py", description="Game price tracker")
+    parser = argparse.ArgumentParser(prog="cli.py", description="Game Sales Hunter CLI")
     commands = parser.add_subparsers(dest="command", required=True, metavar="command")
 
     source_options = argparse.ArgumentParser(add_help=False)
-    source_options.add_argument("--offline", metavar="DIR", help="read prices from JSON fixtures in DIR instead of the internet")
-    source_options.add_argument("--steam", action="store_true", help="also query the Steam store API (experimental)")
+    source_options.add_argument("--offline", metavar="DIR", help="read prices from JSON fixtures in DIR")
+    source_options.add_argument("--steam", action="store_true", help="also query Steam Store API")
     notify_options = argparse.ArgumentParser(add_help=False)
-    notify_options.add_argument("--console", action="store_true", help="print alerts only, do not send Telegram messages")
+    notify_options.add_argument("--console", action="store_true", help="print alerts only, skip Telegram")
 
-    def add(name: str, handler, needs_db: bool, help_text: str, parents=()):
+    def add_cmd(name: str, handler, needs_db: bool, help_text: str, parents=()):
         sub = commands.add_parser(name, help=help_text, description=help_text, parents=list(parents))
         sub.set_defaults(handler=handler, needs_db=needs_db)
         return sub
 
-    sub = add("init-db", _cmd_init_db, False, "create the tables from schema.sql and load the store list")
-    sub.add_argument("--schema", default="schema.sql", help="path to the schema file (default: schema.sql)")
-    sub.add_argument("--skip-stores", action="store_true", help="do not download the store list")
+    # Simplified primary commands
+    sub = add_cmd("register", _cmd_register, True, "register or update your profile with automatic Telegram linking")
+    sub.add_argument("--name", help="your display name")
+    sub.add_argument("--budget", help="monthly gaming budget in TRY")
+    sub.add_argument("--chat-id", type=int, help="optional manual Telegram chat ID")
+    sub.add_argument("--timeout", type=int, default=90, help="seconds to wait for Telegram Start click (default: 90)")
 
-    sub = add("user", _cmd_user, True, "create a user or update their budget")
+    sub = add_cmd("add", _cmd_add, True, "add a game to your wishlist")
+    sub.add_argument("title", nargs="?", help="game title to search and add")
+    sub.add_argument("--user", help="username (optional if only one user exists)")
+    sub.add_argument("--target", help="optional target price in USD")
+
+    sub = add_cmd("remove", _cmd_remove, True, "remove a game from your wishlist")
+    sub.add_argument("title", nargs="?", help="game title to remove")
+    sub.add_argument("--user", help="username (optional if only one user exists)")
+
+    add_cmd("check", _cmd_check, True, "fetch prices, evaluate rules and send alerts", [source_options, notify_options])
+    add_cmd("fetch", _cmd_fetch, True, "download current prices without sending alerts", [source_options])
+
+    sub = add_cmd("watch", _cmd_run_scheduler, False, "monitor prices automatically at intervals", [source_options, notify_options])
+    sub.add_argument("--interval", type=int, default=15, metavar="MINUTES", help="minutes between checks (default: 15)")
+
+    sub = add_cmd("report", _cmd_report, True, "show wishlist report with TRY conversion")
+    sub.add_argument("user", nargs="?", help="username (optional if only one user exists)")
+    sub.add_argument("--output", metavar="FILE", help="write report to FILE")
+
+    sub = add_cmd("init-db", _cmd_init_db, False, "create database tables and load stores")
+    sub.add_argument("--schema", default="schema.sql", help="path to schema.sql")
+    sub.add_argument("--skip-stores", action="store_true", help="skip downloading stores")
+
+    sub = add_cmd("scrape-sales", _cmd_scrape_sales, True, "scrape upcoming Steam sale dates")
+    sub.add_argument("--url", help="sale calendar URL (or set STEAM_SALES_URL)")
+    sub.add_argument("--fallback", metavar="FILE", help="local HTML backup file")
+
+    sub = add_cmd("backup", _cmd_backup, False, "export full database backup via pg_dump")
+    sub.add_argument("--output", metavar="FILE", help="output .sql file path")
+
+    # Backward-compatible aliases
+    sub = add_cmd("user", _cmd_legacy_user, True, "legacy command: user <name> <chat_id> <budget>")
     sub.add_argument("name")
-    sub.add_argument("chat_id", type=int, help="Telegram chat ID")
-    sub.add_argument("budget", help="monthly budget in TRY")
+    sub.add_argument("chat_id", type=int)
+    sub.add_argument("budget")
 
-    sub = add("wish", _cmd_wish, True, "add a game to a user's wishlist (or remove it)")
+    sub = add_cmd("wish", _cmd_wish, True, "legacy command: wish <user> <title>")
     sub.add_argument("user")
     sub.add_argument("title")
-    sub.add_argument("--target", help="target price in USD")
-    sub.add_argument("--remove", action="store_true", help="remove the game instead of adding it")
+    sub.add_argument("--target")
+    sub.add_argument("--remove", action="store_true")
 
-    add("fetch", _cmd_fetch, True, "download current prices and save them (no alerts)", [source_options])
-    add("check", _cmd_check, True, "fetch prices, evaluate the rules and send alerts once", [source_options, notify_options])
+    sub = add_cmd("run-scheduler", _cmd_run_scheduler, False, "alias for 'watch'", [source_options, notify_options])
+    sub.add_argument("--interval", type=int, default=60, metavar="MINUTES")
 
-    sub = add("report", _cmd_report, True, "show a user's wishlist with the best current prices")
-    sub.add_argument("user")
-    sub.add_argument("--output", metavar="FILE", help="write the report to FILE instead of the screen")
-
-    sub = add("scrape-sales", _cmd_scrape_sales, True, "read upcoming Steam sale dates from a web page")
-    sub.add_argument("--url", help="sale calendar page (default: STEAM_SALES_URL from .env)")
-    sub.add_argument("--fallback", metavar="FILE", help="local HTML file used if the page cannot be downloaded")
-
-    sub = add("run-scheduler", _cmd_run_scheduler, False, "run 'check' repeatedly until Ctrl+C", [source_options, notify_options])
-    sub.add_argument("--interval", type=int, default=60, metavar="MINUTES", help="minutes between checks (default: 60)")
-
-    sub = add("backup", _cmd_backup, False, "save the whole database as a .sql file with pg_dump")
-    sub.add_argument("--output", metavar="FILE", help="backup file (default: backups/gamehunt_<time>.sql)")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """
-    Purpose: Main CLI entry point parsing arguments and dispatching to command handlers.
-    Args:
-        argv (Sequence[str] | None): Optional argument list for programmatic testing.
-    Returns:
-        int: Process exit code (0 on success, 1 on error).
-    Raises: None.
-    PDF Topic: Week 10 Slides 80-81 & Week 11 demo workflow.
-    """
     load_dotenv()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    if argv is None and len(sys.argv) == 1:
+        try:
+            return _interactive_menu()
+        except (KeyboardInterrupt, EOFError):
+            print("\nExiting Game Sales Hunter. Goodbye!")
+            return 0
     try:
         args = build_parser().parse_args(argv)
-    except SystemExit as exc:  # argparse exits for --help (code 0) and for bad arguments
+    except SystemExit as exc:
         return 0 if exc.code in (0, None) else 1
     try:
         if args.needs_db:
-            with get_db_connection() as conn:  # commits when the command succeeds, rolls back on error
+            with get_db_connection() as conn:
                 return args.handler(args, PostgresRepository(conn))
         return args.handler(args, None)
     except (ValueError, LookupError, ConnectionError, RuntimeError, OSError, psycopg.Error) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
-    except KeyboardInterrupt:
-        print("\nInterrupted.", file=sys.stderr)
-        return 1
+    except (KeyboardInterrupt, EOFError):
+        print("\nCancelled by user.")
+        return 0
 
 
 if __name__ == "__main__":

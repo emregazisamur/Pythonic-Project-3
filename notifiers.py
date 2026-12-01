@@ -3,28 +3,22 @@
 # Covered PDF Topics: Week 10 - ABC & @abstractmethod (Notice example), super(), Polymorphism, LSP
 
 from abc import ABC, abstractmethod
-from models import Alert, User
 import logging
+import secrets
+import time
 import requests
-logger = logging.getLogger(__name__)
+from models import Alert, User
 
+logger = logging.getLogger(__name__)
 
 class Notifier(ABC):
     """
     Purpose: Abstract notification contract providing shared message sanitization and polymorphic send().
-    PDF Topic: Week 10 Slides 61-64 (Notice ABC, shared clean helper, MRO, and super()).
     """
 
     def clean_message(self, text: str, max_length: int = 4000) -> str:
         """
         Purpose: Strips whitespace and safely truncates messages to channel limits.
-        Args:
-            text (str): Raw alert message.
-            max_length (int): Maximum allowed character length.
-        Returns:
-            str: Sanitized message string.
-        Raises: None.
-        PDF Topic: Week 10 Slides 61 & 64 (Inherited concrete helper invoked via super()).
         """
         ...
         text = text.strip()
@@ -36,14 +30,6 @@ class Notifier(ABC):
     def send(self, user: User, alert: Alert) -> str:
         """
         Purpose: Delivers an alert to the target user and returns a delivery acknowledgment string.
-        Args:
-            user (User): Recipient user entity.
-            alert (Alert): Triggered alert record.
-        Returns:
-            str: Delivery confirmation summary.
-        Raises:
-            ConnectionError: If external delivery fails.
-        PDF Topic: Week 10 Slides 61-63 (Abstract method and Liskov Substitution Principle).
         """
         ...
 
@@ -51,41 +37,94 @@ class Notifier(ABC):
 class TelegramNotifier(Notifier):
     """
     Purpose: Sends notifications via Telegram Bot API sendMessage endpoint.
-    PDF Topic: Week 10 Slide 63 (Concrete Notifier subclass).
     """
 
     def __init__(self, bot_token: str, timeout_sec: float = 8.0) -> None:
-        """
-        Purpose: Initializes Telegram notifier with bot token loaded from environment.
-        Args:
-            bot_token (str): Secret token from BotFather.
-            timeout_sec (float): HTTP timeout in seconds.
-        Returns: None.
-        Raises:
-            ValueError: If bot_token is empty.
-        PDF Topic: Week 10 Slide 54 & secret management.
-        """
-        ...
         if not bot_token or not bot_token.strip():
             raise ValueError("bot_token must not be empty")
         self._bot_token = bot_token.strip()
         self._timeout_sec = timeout_sec
 
+    def _api_get(self, method: str, params: dict[str, object] | None = None, timeout: float | None = None) -> dict:
+        url = f"https://api.telegram.org/bot{self._bot_token}/{method}"
+        try:
+            response = requests.get(url, params=params, timeout=timeout or self._timeout_sec)
+        except requests.RequestException as exc:
+            raise ConnectionError(f"Telegram request failed: {type(exc).__name__}") from None
+        if response.status_code != 200:
+            raise ConnectionError(f"Telegram API returned HTTP {response.status_code}")
+        data = response.json()
+        if not data.get("ok"):
+            raise ConnectionError("Telegram API returned ok=false")
+        return data["result"]
+
+    def get_bot_username(self) -> str:
+        """
+        Purpose: Fetches the bot's public @username via getMe to build a clickable t.me deep link.
+        """
+        result = self._api_get("getMe")
+        username = result.get("username")
+        if not username:
+            raise ConnectionError("Bot username could not be retrieved from Telegram")
+        return str(username)
+
+    def link_chat_id(self, timeout_sec: int = 90) -> int:
+        """
+        Purpose: Generates a t.me deep link, listens for any message or /start from the user,
+                 sends a confirmation reply on Telegram, and returns the numeric chat_id.
+        """
+        username = self.get_bot_username()
+        pairing_code = secrets.token_hex(4)
+
+        existing = self._api_get("getUpdates", params={"timeout": 0})
+        offset = max((u["update_id"] for u in existing), default=-1) + 1
+
+        print("\n--- Telegram Auto-Link ---")
+        print(f"1. Open this link in Telegram: https://t.me/{username}?start={pairing_code}")
+        print("2. Press 'Start' (or send any message like 'hi' in the bot chat).")
+        print(f"Waiting up to {timeout_sec} seconds for confirmation...\n")
+
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            remaining = max(1, min(5, int(deadline - time.monotonic())))
+            updates = self._api_get(
+                "getUpdates",
+                params={"offset": offset, "timeout": remaining},
+                timeout=remaining + 4.0,
+            )
+            for update in updates:
+                offset = update["update_id"] + 1
+                msg = update.get("message") or update.get("edited_message")
+                if not msg or "chat" not in msg:
+                    continue
+                chat = msg["chat"]
+                if chat.get("type") != "private":
+                    continue
+
+                chat_id = int(chat["id"])
+                # Send instant confirmation back to Telegram so the user sees it worked
+                try:
+                    requests.post(
+                        f"https://api.telegram.org/bot{self._bot_token}/sendMessage",
+                        json={
+                            "chat_id": chat_id,
+                            "text": "Connected to Game Sales Hunter! You will receive price alerts here.",
+                        },
+                        timeout=self._timeout_sec,
+                    )
+                except requests.RequestException:
+                    pass
+
+                print(f"Telegram linked successfully! (chat_id={chat_id})")
+                return chat_id
+
+        raise TimeoutError("Timed out waiting for Telegram message. You can also pass --chat-id manually.")
+
     def send(self, user: User, alert: Alert) -> str:
         """
         Purpose: Cleans message via super().clean_message() and sends POST request to Telegram API.
-        Args:
-            user (User): Recipient user containing telegram_chat_id.
-            alert (Alert): Alert to deliver.
-        Returns:
-            str: Acknowledgment string including Telegram message ID.
-        Raises:
-            ConnectionError: If Telegram API responds with a non-200 status.
-        PDF Topic: Week 10 Slides 63-64 (Polymorphism and super()).
         """
-        ...
         text = super().clean_message(alert.message)
-        # The bot token is part of this URL, so it must never end up in an error message or log line.
         url = f"https://api.telegram.org/bot{self._bot_token}/sendMessage"
         try:
             response = requests.post(
@@ -94,7 +133,6 @@ class TelegramNotifier(Notifier):
                 timeout=self._timeout_sec,
             )
         except requests.RequestException as exc:
-            # "from None" hides the original exception, whose text contains the URL (and the token).
             raise ConnectionError(f"Telegram request failed: {type(exc).__name__}") from None
 
         if response.status_code != 200:
@@ -112,23 +150,14 @@ class TelegramNotifier(Notifier):
             raise ConnectionError("Telegram API returned an unexpected response") from None
         return f"telegram: sent to {user.name} (message_id={message_id})"
 
-
 class ConsoleNotifier(Notifier):
     """
     Purpose: Prints formatted 'ALERT: ...' messages to stdout for local testing and offline demos.
-    PDF Topic: Week 10 Slide 63 (Polymorphic console channel) & Slide 80 (CLI ALERT output).
     """
 
     def send(self, user: User, alert: Alert) -> str:
         """
         Purpose: Outputs alert text to terminal and returns confirmation string.
-        Args:
-            user (User): Recipient user.
-            alert (Alert): Alert to display.
-        Returns:
-            str: Console delivery confirmation.
-        Raises: None.
-        PDF Topic: Week 10 Slide 63.
         """
         ...
         print(f"ALERT: [{alert.rule_type}] {user.name} - {self.clean_message(alert.message)}")
@@ -138,22 +167,13 @@ class ConsoleNotifier(Notifier):
 def dispatch_alerts(notifiers: list[Notifier], user: User, alerts: list[Alert]) -> list[str]:
     """
     Purpose: Iterates over a polymorphic list[Notifier] to deliver all new alerts across channels.
-    Args:
-        notifiers (list[Notifier]): Active notification channels.
-        user (User): Recipient user.
-        alerts (list[Alert]): Newly generated alerts.
-    Returns:
-        list[str]: Acknowledgment strings from all successful deliveries.
-    Raises: None (logs channel failures without blocking remaining notifiers).
-    PDF Topic: Week 10 Slide 63 (Single loop over list[Notice]).
     """
-    ...
     acknowledgments: list[str] = []
     for alert in alerts:
         for notifier in notifiers:
             try:
                 acknowledgments.append(notifier.send(user, alert))
-            except Exception as exc:  # one broken channel must not stop the others
+            except Exception as exc:
                 logger.warning(
                     "%s failed for alert %s (%s): %s",
                     type(notifier).__name__, alert.id, alert.rule_type, exc,
