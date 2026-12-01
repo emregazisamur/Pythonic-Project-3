@@ -15,7 +15,6 @@ from database import GameTrackerRepository
 class RuleContext:
     """
     Purpose: Bundles all domain inputs required for evaluating business rules on a price snapshot.
-    PDF Topic: Week 10 Slide 70 (@dataclass).
     """
     repo: GameTrackerRepository
     user: User
